@@ -12,9 +12,13 @@ class ProfileTests(unittest.TestCase):
 
     def test_known_builds_select_distinct_runtime_sites(self):
         profiles = [profile_for(self.image(key)) for key in PROFILES]
-        self.assertEqual(tuple(p.version for p in profiles), ("4.0.0", "4.0.1", "4.0.3"))
+        self.assertEqual(tuple(p.version for p in profiles), ("4.0.0", "4.0.1", "4.0.3", "4.0.5"))
         self.assertEqual(len({p.quit_sites for p in profiles}), len(profiles))
-        self.assertEqual(len({p.availability_entry for p in profiles}), len(profiles))
+        # il2cpp game code moves every release; the native engine part may not
+        # (4.0.5 keeps 4.0.3's crash callback, availability helper and CFString),
+        # so only whole-profile identity is required for those.
+        self.assertEqual(len(set(profiles)), len(profiles))
+        self.assertEqual(len({p.bundle_literal for p in profiles}), len(profiles))
 
     def test_unknown_build_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, "Unsupported UnityFramework"):

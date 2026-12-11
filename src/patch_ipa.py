@@ -8,14 +8,58 @@ spec.json: {"replace": {"<entry name>": "<file to use>", ...},
             "drop_prefix": ["Payload/Phigros.app/_CodeSignature/", ...]}
 "add" entries are new members not present in the source archive (drop_prefix
 applies to source members only, so a whole subtree can be dropped and refilled).
+
+ZIP64 sources are accepted (single disk only).  Some IPAs mark every member
+whose local header lies past 2 GiB with a ZIP64 extra field and end with a
+ZIP64 end record even though all values fit in 32 bits; such members keep
+their ZIP64 extra, with the offset inside it updated, and the output keeps the
+ZIP64 end record.
 """
 import json, struct, sys, zlib, os, mmap
 
 LFH = struct.Struct("<IHHHHHIIIHH")
 CDH = struct.Struct("<IHHHHHHIIIHHHHHII")   # includes the 4-byte sig
 EOCD = struct.Struct("<IHHHHIIH")
+EOCD64 = struct.Struct("<IQHHIIQQQQ")       # ZIP64 end of central directory record
+LOC64 = struct.Struct("<IIQI")              # ZIP64 end of central directory locator
 
 CHUNK = 1 << 20
+U32 = 0xFFFFFFFF
+
+
+def split_extra(extra):
+    """[(id, data)] of a ZIP extra field; rejects malformed blocks."""
+    out, p = [], 0
+    while p < len(extra):
+        if p + 4 > len(extra):
+            raise SystemExit("truncated ZIP extra field")
+        hid, hl = struct.unpack_from("<HH", extra, p)
+        if p + 4 + hl > len(extra):
+            raise SystemExit("truncated ZIP extra field")
+        out.append((hid, bytes(extra[p + 4:p + 4 + hl])))
+        p += 4 + hl
+    return out
+
+
+def zip64_slots(us, cs, lho, data, where):
+    """Resolve 0xFFFFFFFF fields from a ZIP64 extra block.
+
+    Returns (usize, csize, lh_off, offset of the lh_off value inside the block
+    or None).  Values appear in the fixed order usize, csize, lh_off, disk, and
+    only for the fields that are 0xFFFFFFFF in the header.
+    """
+    vals, p, lho_at = [], 0, None
+    for name, v in (("usize", us), ("csize", cs), ("lh_off", lho)):
+        if v != U32:
+            vals.append(v)
+            continue
+        if p + 8 > len(data):
+            raise SystemExit(f"ZIP64 extra too short for {name} in {where}")
+        if name == "lh_off":
+            lho_at = p
+        vals.append(struct.unpack_from("<Q", data, p)[0])
+        p += 8
+    return vals[0], vals[1], vals[2], lho_at
 
 
 def parse_central(b):
@@ -32,14 +76,27 @@ def parse_central(b):
     if i < 0:
         raise SystemExit("no valid EOCD")
     sig, dnum, cnum, n_disk, n_tot, cdsize, cdoff, clen = EOCD.unpack_from(b, i)
+    cd_end = i
+    zip64 = False
     # A ZIP64 locator belongs immediately before EOCD, never in file data.
-    if i >= 20 and b[i-20:i-16] == b"PK\x06\x07":
-        raise SystemExit("ZIP64 locator present - unsupported")
-    if n_tot == 0xFFFF or cdsize == 0xFFFFFFFF or cdoff == 0xFFFFFFFF:
-        raise SystemExit("ZIP64 central directory - unsupported")
+    if i >= LOC64.size and b[i-20:i-16] == b"PK\x06\x07":
+        _, loc_disk, rec_off, n_disks = LOC64.unpack_from(b, i - 20)
+        if loc_disk != 0 or n_disks != 1:
+            raise SystemExit("multi-disk zip - unsupported")
+        if rec_off + EOCD64.size > i - 20 or b[rec_off:rec_off+4] != b"PK\x06\x06":
+            raise SystemExit("ZIP64 locator does not point at a ZIP64 end record")
+        (_, rec_size, _, _, dnum, cnum, n_disk, n_tot, cdsize,
+         cdoff) = EOCD64.unpack_from(b, rec_off)
+        # The record (12 + rec_size bytes) must end right at the locator.
+        if rec_off + 12 + rec_size != i - 20:
+            raise SystemExit("ZIP64 end record size mismatch")
+        cd_end = rec_off
+        zip64 = True
+    elif n_tot == 0xFFFF or cdsize == U32 or cdoff == U32:
+        raise SystemExit("ZIP64 values without a ZIP64 locator")
     if dnum or cnum or n_disk != n_tot:
         raise SystemExit("multi-disk zip - unsupported")
-    if cdoff + cdsize != i:
+    if cdoff + cdsize != cd_end:
         raise SystemExit("central directory boundary mismatch")
     ents = []
     p = cdoff
@@ -50,14 +107,31 @@ def parse_central(b):
          dsk, iat, eat, lho) = CDH.unpack_from(b, p)
         name = b[p+46:p+46+nl].decode("utf-8", "surrogateescape")
         comment = bytes(b[p+46+nl+el: p+46+nl+el+cl])
+        lho_extra = None    # offset, inside the central record, of a 64-bit lh_off
+        if U32 in (cs, us, lho):
+            if not zip64:
+                raise SystemExit(f"ZIP64 member without ZIP64 end record: {name}")
+            ep = p + 46 + nl
+            for hid, data in split_extra(b[ep:ep + el]):
+                if hid == 0x0001:
+                    us, cs, lho, at = zip64_slots(us, cs, lho, data, name)
+                    if at is not None:
+                        lho_extra = ep + 4 + at - p
+                    break
+                ep += 4 + len(data)
+            else:
+                raise SystemExit(f"ZIP64 member has no ZIP64 extra field: {name}")
+            if dsk == 0xFFFF:
+                raise SystemExit("multi-disk zip - unsupported")
         ents.append(dict(raw=None, off=p, name=name, vm=vm, vn=vn, flags=flg,
                          method=meth, mtime=mt, mdate=md, crc=crc, csize=cs,
                          usize=us, nl=nl, el=el, cl=cl, comment=comment, iattr=iat,
-                         eattr=eat, lh_off=lho, cd_len=46+nl+el+cl))
+                         eattr=eat, lh_off=lho, cd_len=46+nl+el+cl,
+                         lho_extra=lho_extra))
         p += 46 + nl + el + cl
     if p != cdoff + cdsize:
         raise SystemExit("central directory size mismatch")
-    return ents, cdoff, cdsize, i
+    return ents, cdoff, cdsize, i, zip64
 
 
 def deflate_file(fh, level=6):
@@ -90,6 +164,10 @@ def local_hdr_info(b, e):
     if sg != 0x04034B50:
         raise SystemExit(f"bad local header for {e['name']}")
     extra = b[e["lh_off"]+30+nl: e["lh_off"]+30+nl+el]
+    # The rewritten member stores its real 32-bit sizes in the header, so a
+    # ZIP64 block copied from the old member would contradict them.
+    extra = b"".join(struct.pack("<HH", hid, len(d)) + d
+                     for hid, d in split_extra(extra) if hid != 0x0001)
     return vn, flg & ~0x08, bytes(extra)   # drop bit 3 (data descriptor)
 
 
@@ -102,7 +180,7 @@ def main():
 
     fh_in = open(inp, "rb")
     b = mmap.mmap(fh_in.fileno(), 0, access=mmap.ACCESS_READ)
-    ents, cdoff, cdsize, eocd_at = parse_central(b)
+    ents, cdoff, cdsize, eocd_at, zip64 = parse_central(b)
     by_off = sorted(ents, key=lambda e: e["lh_off"])
     for k, e in enumerate(by_off):
         e["span_end"] = by_off[k+1]["lh_off"] if k+1 < len(by_off) else cdoff
@@ -171,6 +249,8 @@ def main():
     cd_start = pos
     for e in kept:
         if e.get("replaced"):
+            if e["lh_off"] >= U32 or e["csize"] >= U32 or e["usize"] >= U32:
+                raise SystemExit(f"rewritten member needs ZIP64 - unsupported: {e['name']}")
             nb = e["name"].encode()
             extra = e.get("extra", b"")
             ce = CDH.pack(0x02014B50, e["vm"], e["vn"], e["flags"], e["method"],
@@ -182,12 +262,24 @@ def main():
             pos += 46 + len(nb) + len(extra) + e.get("cl", 0)
         else:
             raw = bytearray(b[e["off"]:e["off"]+e["cd_len"]])
-            struct.pack_into("<I", raw, 42, e["lh_off"])
+            if e.get("lho_extra") is not None:
+                struct.pack_into("<Q", raw, e["lho_extra"], e["lh_off"])
+            elif e["lh_off"] >= U32:
+                raise SystemExit(f"member moved past 4 GiB without a ZIP64 field: {e['name']}")
+            else:
+                struct.pack_into("<I", raw, 42, e["lh_off"])
             out.write(raw)
             pos += e["cd_len"]
     cd_size = pos - cd_start
-    out.write(EOCD.pack(0x06054B50, 0, 0, len(kept), len(kept), cd_size,
-                        cd_start, 0))
+    n = len(kept)
+    if zip64 or n >= 0xFFFF or cd_start >= U32 or cd_size >= U32:
+        rec_off = pos
+        out.write(EOCD64.pack(0x06064B50, EOCD64.size - 12, 45, 45, 0, 0,
+                              n, n, cd_size, cd_start))
+        out.write(LOC64.pack(0x07064B50, 0, rec_off, 1))
+        pos += EOCD64.size + LOC64.size
+    out.write(EOCD.pack(0x06054B50, 0, 0, min(n, 0xFFFF), min(n, 0xFFFF),
+                        min(cd_size, U32), min(cd_start, U32), 0))
     out.close()
     print(f"entries {len(ents)} -> {len(kept)}   cd 0x{cd_start:X}..0x{pos:X} ({cd_size})")
     print(f"output {outp} {os.path.getsize(outp)} bytes (input {len(b)})")
