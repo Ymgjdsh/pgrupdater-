@@ -27,6 +27,7 @@
 | `src/chained2dyld.py` | Mach-O 转换主程序 |
 | `src/port_to_ios12.py` | 从解密 IPA 执行完整转换流程 |
 | `src/runtime_profiles.py` | 按 UnityFramework UUID 选择 4.0.0 / 4.0.1 / 4.0.3 / 4.0.5 补丁位置 |
+| `src/find_profile.py` | 从新版破壳 IPA 自动定位全部补丁点，输出可直接加入 `runtime_profiles.py` 的配置 |
 | `src/fix_classic_segments.py` | 修复 classic fixup 的段顺序和段索引 |
 | `src/verify_ios14.py` | iOS 12/13/14 加载规则的离线检查 |
 | `src/verify_segment_repair.py` | 按虚拟地址和符号语义比较修复前后文件 |
@@ -59,6 +60,14 @@ path\to\pgrupdater-\port_to_ios12.cmd path\to\decrypted-input.ipa path\to\output
 请保留整个便携文件夹，包括 `PhigrosPortWorker.exe` 和 `_internal`。
 转换在隐藏的工作进程中运行，界面显示当前阶段和实时日志；检查输出 IPA 的关键文件、版本与最低系统版本后自动打开资源管理器并选中成品。
 App Store 原始加密 IPA（`cryptid=1`）会在开始时被明确拒绝，本工具不提供解密功能。
+
+适配新版本时只需要新版的破壳 IPA，不需要旧版 IPA：
+
+```powershell
+python src/find_profile.py path\to\new-decrypted.ipa
+```
+
+它按各补丁脚本自身校验的指令和字符串特征定位补丁点。每个补丁点都唯一命中时，会输出一条 `RuntimeProfile`；有缺失或歧义时会列出候选，并拒绝输出，这种情况需要先人工反汇编确认。加入配置后，再运行完整转换和各项检查。
 
 运行测试：
 
