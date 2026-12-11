@@ -25,6 +25,23 @@ class PipelineTests(unittest.TestCase):
                     port.check_unencrypted_header(header, "fixture")
             else:
                 port.check_unencrypted_header(header, "fixture")
+    def test_signing_slot_gets_empty_superblob(self):
+        # header + LC_CODE_SIGNATURE pointing at a zero-filled 0x40-byte slot
+        header = struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0, 6, 1, 16, 0, 0)
+        image = header + struct.pack("<4I", 0x1D, 16, 0x40, 0x40) + bytes(0x50)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"image"
+            path.write_bytes(image)
+            port.seal_signature_slot(str(path))
+            data = path.read_bytes()
+            self.assertEqual(len(data), len(image))
+            self.assertEqual(struct.unpack_from(">III", data, 0x40), (0xFADE0CC0, 12, 0))
+            self.assertEqual(data[:0x40], image[:0x40])
+            self.assertEqual(data[0x4C:], image[0x4C:])
+            # a slot that already holds data is never overwritten
+            with self.assertRaisesRegex(SystemExit, "not empty"):
+                port.seal_signature_slot(str(path))
+
     def test_required_weak_list_is_shipped(self):
         weak = Path(port.DEFAULT_WEAK_FILE)
         self.assertTrue(weak.is_file())
