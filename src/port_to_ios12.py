@@ -100,6 +100,39 @@ def sh(args, expected=None):
         sys.exit(f"stage succeeded without producing a non-empty output: {expected}")
 
 
+EMPTY_SUPERBLOB = struct.pack(">III", 0xFADE0CC0, 12, 0)   # CSMAGIC_EMBEDDED_SIGNATURE, length, count
+
+
+def seal_signature_slot(path):
+    """Put an empty but valid SuperBlob at the start of the signing slot.
+
+    The slot is otherwise all zeros.  Sideloadly-class signers overwrite it
+    blindly, but stricter signers (e.g. Impactor / apple-codesign) parse the
+    existing blob first and stop with "bad header magic in embedded signature
+    super blob" on a zero magic.  An empty SuperBlob (no code directory) is
+    the shape of an unsigned image and changes no size or offset.
+    """
+    with open(path, "r+b") as f:
+        header = f.read(32)
+        ncmds, sizeofcmds = struct.unpack_from("<II", header, 16)
+        cmds = f.read(sizeofcmds)
+        off = 0
+        slot = None
+        for _ in range(ncmds):
+            cmd, size = struct.unpack_from("<II", cmds, off)
+            if cmd == 0x1D:
+                slot = struct.unpack_from("<II", cmds, off + 8)
+            off += size
+        if slot is None or slot[1] < len(EMPTY_SUPERBLOB):
+            raise SystemExit(f"no usable LC_CODE_SIGNATURE slot in {path}")
+        f.seek(slot[0])
+        if f.read(len(EMPTY_SUPERBLOB)).strip(b"\0"):
+            raise SystemExit(f"signing slot of {path} is not empty")
+        f.seek(slot[0])
+        f.write(EMPTY_SUPERBLOB)
+    print(f"   empty SuperBlob at 0x{slot[0]:X} (slot 0x{slot[1]:X} bytes) in {os.path.basename(path)}")
+
+
 def convert_image(src, dst, framework, weak_file, no_quit_patch=False):
     def run(script, source, output, extra=()):
         sh([PY, os.path.join(HERE, script), source, output] + list(extra), expected=output)
@@ -125,6 +158,7 @@ def convert_image(src, dst, framework, weak_file, no_quit_patch=False):
         relocated = dst + ".relocated"
         run("relocate_streams.py", versioned, relocated)
         run("clear_codesig.py", relocated, dst)
+    seal_signature_slot(dst)
 
 
 def patch_plist(src, dst):

@@ -2,7 +2,7 @@
 
 Profiles are selected by LC_UUID, which survives the converter's link-edit
 rewrites. Patch entry bytes and semantic anchors are checked separately.
-The 4.0.3 profile requires device validation after offline checks.
+The 4.0.3 and 4.0.5 profiles require device validation after offline checks.
 """
 from dataclasses import dataclass
 from uuid import UUID
@@ -36,6 +36,11 @@ PROFILES = {
         "4.0.3", (0x39237A0, 0x39237F0), 0x8A1D48, 0x1443D08,
         0x47E6FE8, 0x43A3874, 0x3C31620, 0x480FDB8,
         0x4490440, 0x4490440, 0x4490440),
+    # Store listing 4.1.0.1; the IPA's CFBundleShortVersionString is 4.0.5.
+    "b5aa815d-50bf-3359-a384-e62f3e39630f": RuntimeProfile(
+        "4.0.5", (0x392384C, 0x392389C), 0x8A1D48, 0x1443D08,
+        0x47E6FE8, 0x43A3934, 0x3C316C0, 0x480FDB8,
+        0x4490500, 0x4490500, 0x4490500),
 }
 
 

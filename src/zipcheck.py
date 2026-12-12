@@ -112,6 +112,11 @@ class ZipRaw:
                         z64["lho"] = struct.unpack_from("<Q", body, q)[0]
                         q += 8
                 p += 4 + hsz
+            # 0xFFFFFFFF fields are placeholders; the real values live in the
+            # ZIP64 extra (Info-ZIP uses it for offsets past 2 GiB).
+            usize = z64.get("usize", usize)
+            csize = z64.get("csize", csize)
+            lho = z64.get("lho", lho)
             self.entries.append(dict(
                 name=name, made_by=made_by, need_ver=need_ver, flags=flags, method=method,
                 crc=crc, csize=csize, usize=usize, eattr=eattr, iattr=iattr, lho=lho,
